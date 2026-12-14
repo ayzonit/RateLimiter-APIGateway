@@ -1,57 +1,175 @@
-# Rate-Limited API Gateway (Go + Redis)
+# Cloud Rate Limiter Platform
 
-A small API gateway in Go that authenticates requests with JWTs, rate limits each user with a
-distributed **token bucket** in Redis, and reverse-proxies allowed requests to backend services.
+An API Gateway written in Go that implements distributed rate limiting using Redis, Lua, and the token bucket algorithm.
+
+---
+
+## Overview
+
+This project demonstrates a backend system where all client requests pass through an API Gateway that enforces authentication and rate limiting before routing them to downstream services.
+
+The gateway handles high concurrency with Go's lightweight goroutines and ensures controlled traffic flow by limiting requests to a fixed rate per client.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Client([Client]) -->|Bearer JWT| GW
+
+    subgraph GW[API Gateway - Go]
+        direction LR
+        Auth[JWT Auth] --> RL[Token Bucket<br/>Rate Limiter] --> Proxy[Reverse Proxy]
+    end
+
+    RL <-->|EVALSHA token_bucket.lua| Redis[(Redis)]
+    Proxy -->|X-User-ID| Backend[Downstream Service]
+
+    Auth -.->|invalid token| E401[401 Unauthorized]
+    RL -.->|bucket empty| E429[429 Too Many Requests]
+```
+
+### Request Flow
+
+1. Client sends request with a JWT bearer token
+2. Gateway validates the token (HS256 signature, expiry, subject)
+3. Gateway runs the token bucket Lua script in Redis for that user
+4. Rate limiting logic is executed atomically inside Redis
+5. If within limit → request is forwarded to the downstream service
+6. If limit exceeded → request is rejected with HTTP 429
+
+---
+
+## Components
+
+### main.go
+
+Loads configuration, registers routes, and reverse-proxies requests to downstream services.
+
+### auth.go
+
+Validates JWT bearer tokens and forwards the user id to downstream services as `X-User-ID`.
+
+### ratelimit.go
+
+Runs the token bucket check for each user and sets the `X-RateLimit-*` and `Retry-After` headers.
+
+### token_bucket.lua
+
+The token bucket algorithm, executed atomically inside Redis.
+
+### backend (httpbin)
+
+Example downstream service to demonstrate routing through the gateway.
+
+### tests
+
+Unit tests (`gateway_test.go`) and a k6 load test (`tests/load-test.js`).
+
+---
+
+## Tech Stack
+
+* Backend: Go
+* HTTP: net/http, httputil.ReverseProxy
+* Authentication: JWT (HS256)
+* Rate Limiting: Redis + Lua scripting
+* Containerization: Docker, Docker Compose
+* Load Testing: k6
+
+---
+
+## Project Structure
 
 ```
-client ──► gateway ──► JWT check ──► token bucket (Redis + Lua) ──► reverse proxy ──► backend
-                          │ 401              │ 429 + Retry-After
+RateLimiter-APIGateway/
+│
+├── main.go
+├── auth.go
+├── ratelimit.go
+├── token_bucket.lua
+├── gateway_test.go
+├── tests/
+│   └── load-test.js
+├── Dockerfile
+├── docker-compose.yml
+└── go.mod
 ```
 
-## How it works
+---
 
-| Step | What happens |
-|------|--------------|
-| Auth | `Authorization: Bearer <jwt>` must be an HS256 token with `sub` and `exp`. Otherwise **401**. The user id is forwarded to the backend as `X-User-ID`. |
-| Rate limit | One bucket per user in Redis. Each request takes one token; tokens refill continuously at `RATE_REFILL_PER_SEC` up to `RATE_CAPACITY`. Empty bucket: **429** with `Retry-After`. |
-| Proxy | `/api/<path>` is forwarded to the configured backend as `/<path>`. |
+## Rate Limiting Design
 
-Every response carries `X-RateLimit-Limit` and `X-RateLimit-Remaining`.
+### Algorithm: Token Bucket
 
-### Why Redis + Lua
-Checking a bucket is read-refill-decrement-write. Done as separate Redis calls, two gateway
-instances could both read "1 token left" and both let a request through. The whole step runs
-inside one Lua script ([token_bucket.lua](token_bucket.lua)), which Redis executes atomically, so
-the limit holds no matter how many gateway instances run. The script reads Redis' own clock
-(`TIME`), so instances with skewed clocks still agree.
+* Each client has a bucket of tokens
+* Tokens are refilled at a fixed rate
+* Each request consumes one token
+* Requests are rejected when tokens are unavailable
 
-### Why token bucket
-It allows short bursts (up to `capacity`) while holding the long-run average to the refill rate,
-and avoids the double-burst at window edges that fixed-window counters have.
+### Why Token Bucket
 
-### Failure mode
-If Redis is down the gateway **fails open**: requests pass without limiting and an error is
-logged. Availability of the API is kept over strict limiting.
+* Allows controlled bursts
+* Maintains smooth request flow
+* Avoids fixed-window boundary spikes
 
-## Run it
+---
+
+## Redis + Lua Integration
+
+Rate limiting requires atomic operations:
+
+* Read token count
+* Update token state
+
+Lua scripts are used to ensure both operations execute atomically inside Redis, preventing race conditions under concurrent load. The script uses Redis' own clock (`TIME`), so multiple gateway instances agree on time.
+
+If Redis is unavailable, the gateway fails open: requests are allowed through and the error is logged.
+
+---
+
+## Setup and Installation
+
+### Prerequisites
+
+* Go 1.23+
+* Redis
+* Docker (optional)
+
+### Run using Docker Compose
 
 ```bash
 docker compose up --build
 ```
 
-Get a token and send requests (burst of 10, refill 5/s by default):
+### Run manually
 
 ```bash
-TOKEN=$(docker compose exec gateway /gateway token alice)
-
-curl -i localhost:8080/api/get -H "Authorization: Bearer $TOKEN"     # 200, X-RateLimit-Remaining: 9
-for i in $(seq 1 15); do
-  curl -s -o /dev/null -w "%{http_code}\n" localhost:8080/api/get -H "Authorization: Bearer $TOKEN"
-done                                                                 # 200s, then 429s
-curl -i localhost:8080/api/get                                       # 401
+git clone https://github.com/ayzonit/RateLimiter-APIGateway.git
+cd RateLimiter-APIGateway
+go mod tidy
 ```
 
-## Configuration
+Start Redis:
+
+```bash
+redis-server
+```
+
+Run the gateway:
+
+```bash
+JWT_SECRET=dev-secret-change-me ROUTES=/api/=http://localhost:9000 go run .
+```
+
+Generate a token:
+
+```bash
+JWT_SECRET=dev-secret-change-me go run . token alice
+```
+
+### Configuration
 
 | Env var | Default | Meaning |
 |---------|---------|---------|
@@ -62,20 +180,43 @@ curl -i localhost:8080/api/get                                       # 401
 | `ROUTES` | `/api/=http://localhost:9000` | `prefix=url` pairs, comma separated |
 | `PORT` | `8080` | Listen port |
 
-## Tests
+### Run tests
 
 ```bash
-go mod tidy                          # first time only: creates go.sum
-docker compose up -d redis
-go test ./...                        # auth, route parsing, and rate limit against real Redis
-k6 run tests/load-test.js            # load test, 800 virtual users each with own bucket
+go test ./...
+k6 run tests/load-test.js
 ```
 
-## Code
+---
 
-| File | Purpose |
-|------|---------|
-| [main.go](main.go) | Config, routes, reverse proxy, request logging |
-| [auth.go](auth.go) | JWT validation middleware, token generation |
-| [ratelimit.go](ratelimit.go) | Rate-limit middleware and headers |
-| [token_bucket.lua](token_bucket.lua) | Atomic token bucket run inside Redis |
+## API Behavior
+
+### Successful Request
+
+* Status: 200 OK
+* Headers: `X-RateLimit-Limit`, `X-RateLimit-Remaining`
+
+### Unauthorized Request
+
+* Status: 401 Unauthorized
+
+### Rate Limited Request
+
+* Status: 429 Too Many Requests
+* Headers: `Retry-After`
+
+---
+
+## Future Improvements
+
+* Dynamic rate limits per user tier
+* Distributed tracing and observability
+* Circuit breaker integration
+* Centralized logging and monitoring
+* Autoscaling with Kubernetes
+
+---
+
+## Author
+
+Ayush Bhattacharjee
